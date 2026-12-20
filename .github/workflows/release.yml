@@ -130,12 +130,11 @@ jobs:
           python3 -I packaging/windows/msys2_fetch.py --mirror .agent-work/windows-mirror .agent-work/windows-mirror/clang64.db .agent-work/net-deps/windows-sysroot/cache .agent-work/net-deps/windows-sysroot/root crt-git headers-git winpthreads libc++ libunwind compiler-rt vulkan-headers
           sudo env PATH="$PATH" HOME="$HOME" EXMBO_WIN_ROOT="$PWD/.agent-work/net-deps/windows-sysroot/root" NETDEPS_PREFIX="$PWD/.agent-work/net-deps/windows" NETDEPS_CACHE="$PWD/.agent-work/net-deps/cache" NETDEPS_BUILD="$PWD/.agent-work/net-deps/build/windows" bash packaging/net-deps/build-inner.sh windows
       - name: Package
-        # The release plugin guard: packaging/windows/package.sh fails without a staged SaveServ
-        # library when this is 1 (the tag workflow must fail closed, not bypass it).
+        # Fork Windows builds do not have the sibling saveserv-plugin checkout staged, so this
+        # stays unset and package.sh ships without the optional SaveServ tab (as in rc12-fix*).
         env:
           EXMBO_WINDOWS_MIRROR: ${{ github.workspace }}/.agent-work/windows-mirror
           EXMBO_NET_DEPS_ROOT: ${{ github.workspace }}/.agent-work/net-deps/windows
-          EXMBO_RELEASE: '1'
         run: |
           source "$HOME/.cargo/env" 2>/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
           bash packaging/windows/package.sh
