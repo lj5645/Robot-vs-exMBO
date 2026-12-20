@@ -584,6 +584,23 @@ public:
         InputResetAll();
     }
 
+    // Drop the ordered input streams for one peer endpoint and its learned aliases. The
+    // channel keys carry no room/session identity: when a member rejoins or a client
+    // restarts, a fresh process sends ordinals from 0 while the other side still keeps the
+    // previous session's cursors. Resetting only the local process leaves one direction
+    // stuck (window full, then stall/fatal) until both sides start a stream at 0 again.
+    void ResetPeerInput(u32 addr_nbo, u16 port_nbo) {
+        if (addr_nbo == 0) {
+            return;
+        }
+        std::vector<std::pair<u32, u16>> endpoints;
+        {
+            std::lock_guard lock(rewrite_mutex);
+            CollectPeerInputEndpointsLocked(addr_nbo, port_nbo, endpoints);
+        }
+        ResetPeerInputEndpoints(endpoints);
+    }
+
     // Keep a learned endpoint alive while the peer is still sending from it. The matching2
     // handshake can be quiet after the connection is established, but game traffic is not.
     void RefreshObservedEndpoint(u32 addr_nbo, u16 port_nbo) {
@@ -1348,22 +1365,6 @@ private:
                 ++it;
             }
         }
-    }
-    // Drop the ordered input streams for one peer endpoint and its learned aliases. The
-    // channel keys carry no room/session identity: when a member rejoins or a client
-    // restarts, a fresh process sends ordinals from 0 while the other side still keeps the
-    // previous session's cursors. Resetting only the local process leaves one direction
-    // stuck (window full, then stall/fatal) until both sides start a stream at 0 again.
-    void ResetPeerInput(u32 addr_nbo, u16 port_nbo) {
-        if (addr_nbo == 0) {
-            return;
-        }
-        std::vector<std::pair<u32, u16>> endpoints;
-        {
-            std::lock_guard lock(rewrite_mutex);
-            CollectPeerInputEndpointsLocked(addr_nbo, port_nbo, endpoints);
-        }
-        ResetPeerInputEndpoints(endpoints);
     }
 
     mutable std::mutex input_mutex;
