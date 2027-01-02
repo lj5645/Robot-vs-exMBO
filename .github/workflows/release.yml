@@ -21,6 +21,9 @@ permissions:
 
 jobs:
   appimage:
+    # Upstream's Linux job; fork releases are Windows-only (release-windows.yml) and dispatch this
+    # workflow just for the windows job, which upstream's Policy suites would otherwise fail.
+    if: github.repository == 'azlekayn/Robot-vs-exMBO'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -144,6 +147,8 @@ jobs:
           path: dist/Robot-vs-exMBO-windows.zip
 
   publish:
+    # Needs the upstream appimage job, so it is skipped on the fork (whose releases are published
+    # by release-windows.yml); its asset names still carry the tag to match release-windows.yml.
     needs: [appimage, windows]
     runs-on: ubuntu-24.04
     permissions:
@@ -158,11 +163,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
+          appimage="Robot-vs-exMBO-x86_64-$TAG.AppImage"
+          tarball="Robot-vs-exMBO-linux-x86_64-$TAG.tar.gz"
+          zip="Robot-vs-exMBO-windows-$TAG.zip"
+          mv dist/Robot-vs-exMBO-x86_64.AppImage "dist/$appimage"
+          mv dist/Robot-vs-exMBO-linux-x86_64.tar.gz "dist/$tarball"
+          mv dist/Robot-vs-exMBO-windows.zip "dist/$zip"
+          (cd dist && sha256sum "$appimage" > "$appimage.sha256" \
+              && sha256sum "$tarball" > "$tarball.sha256" \
+              && sha256sum "$zip" > "$zip.sha256")
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "$TAG" --notes "" || gh release view "$TAG" >/dev/null
-          (cd dist && sha256sum Robot-vs-exMBO-x86_64.AppImage > Robot-vs-exMBO-x86_64.AppImage.sha256 \
-              && sha256sum Robot-vs-exMBO-linux-x86_64.tar.gz > Robot-vs-exMBO-linux-x86_64.tar.gz.sha256 \
-              && sha256sum Robot-vs-exMBO-windows.zip > Robot-vs-exMBO-windows.zip.sha256)
           gh release upload "$TAG" \
-            dist/Robot-vs-exMBO-x86_64.AppImage dist/Robot-vs-exMBO-x86_64.AppImage.sha256 \
-            dist/Robot-vs-exMBO-linux-x86_64.tar.gz dist/Robot-vs-exMBO-linux-x86_64.tar.gz.sha256 \
-            dist/Robot-vs-exMBO-windows.zip dist/Robot-vs-exMBO-windows.zip.sha256 --clobber
+            "dist/$appimage" "dist/$appimage.sha256" \
+            "dist/$tarball" "dist/$tarball.sha256" \
+            "dist/$zip" "dist/$zip.sha256" --clobber
