@@ -1,44 +1,130 @@
 name: release-windows
 
-# Attaches the Windows zip from an existing successful build run to a GitHub release.
-# Used for the Windows-only fork builds where the upstream Linux AppImage job is not run.
+# Fork Windows release in one dispatch: picks the next version tag, tags main, builds the Windows
+# zip with release.yml, and attaches it to the GitHub release as Robot-vs-exMBO-windows-<tag>.zip.
+# The next tag is v<version.txt>-fix<N+1>: the base follows the upstream version in version.txt
+# and the fix number is one past the highest fork tag (v0.8.0-rc14-fix1 -> v0.8.0-rc14-fix2).
+# A failed run can be resumed by dispatching again with the created tag and/or build run id.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag'
-        required: true
-        default: 'v0.8.0-rc14-fix1'
+        description: 'Existing release tag to reuse (empty: next v<version.txt>-fix<N+1>)'
+        required: false
+        default: ''
       run_id:
-        description: 'Actions run id holding the Robot-vs-exMBO-windows.zip artifact'
-        required: true
+        description: 'Existing release.yml run id holding the Robot-vs-exMBO-windows.zip artifact (empty: dispatch the build)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
-  actions: read
+  actions: write
 
 jobs:
-  publish-windows:
+  release-windows:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: Robot-vs-exMBO-windows.zip
-          path: dist
-          run-id: ${{ github.event.inputs.run_id }}
-          github-token: ${{ github.token }}
-          repository: ${{ github.repository }}
-      - name: Attach to the release
+          fetch-depth: 0
+      - name: Tag the next version and build it
+        id: build
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.tag }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_RUN_ID: ${{ github.event.inputs.run_id }}
         run: |
-          (cd dist && sha256sum Robot-vs-exMBO-windows.zip > Robot-vs-exMBO-windows.zip.sha256)
+          set -euo pipefail
+          if [[ -n $INPUT_TAG ]]; then
+            tag=$INPUT_TAG
+          else
+            base="v$(tr -d ' \t\r\n' < version.txt)"
+            max=0
+            for t in $(git tag -l "$base-fix*"); do
+              n=${t#"$base-fix"}
+              if [[ $n =~ ^[0-9]+$ ]] && (( n > max )); then max=$n; fi
+            done
+            tag="$base-fix$((max + 1))"
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "tag $tag already exists; pass it in the tag input to reuse it" >&2
+              exit 1
+            fi
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -a "$tag" -m "Robot vs exMBO $tag" HEAD
+            git push origin "refs/tags/$tag"
+            echo "created release tag $tag at $(git rev-parse --short HEAD)"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          run_id=$INPUT_RUN_ID
+          if [[ -z $run_id ]]; then
+            sha=$(git rev-parse HEAD)
+            before=$(gh run list --workflow=release.yml --limit 50 --json databaseId --jq '.[].databaseId')
+            # A tag pushed with GITHUB_TOKEN does not start a push workflow; dispatch it on the tag.
+            gh workflow run release.yml --ref "$tag" -f tag="$tag"
+            for _ in $(seq 1 30); do
+              sleep 10
+              run_id=$(gh run list --workflow=release.yml --limit 50 --json databaseId,headSha \
+                --jq ".[] | select(.headSha == \"$sha\") | .databaseId" |
+                while read -r id; do
+                  if ! grep -qx "$id" <<<"$before"; then echo "$id"; break; fi
+                done)
+              [[ -n $run_id ]] && break
+            done
+            if [[ -z $run_id ]]; then
+              echo "could not find the release.yml run dispatched for $tag" >&2
+              exit 1
+            fi
+            echo "release.yml run $run_id: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
+            deadline=$((SECONDS + 10800))
+            while :; do
+              run_status=$(gh run view "$run_id" --json status --jq .status 2>/dev/null || true)
+              line=$(gh run view "$run_id" --json jobs \
+                --jq '.jobs[] | select(.name == "windows") | "\(.status) \(.conclusion // "")"' 2>/dev/null || true)
+              read -r wstatus wconclusion <<<"$line" || true
+              if [[ ${wstatus:-} == completed ]]; then
+                if [[ ${wconclusion:-} != success ]]; then
+                  echo "windows build failed in run $run_id" >&2
+                  exit 1
+                fi
+                break
+              fi
+              if [[ $run_status == completed ]]; then
+                echo "release.yml run $run_id ended without a windows job" >&2
+                exit 1
+              fi
+              if (( SECONDS >= deadline )); then
+                echo "timed out waiting for the windows job of run $run_id" >&2
+                exit 1
+              fi
+              sleep 45
+            done
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+      - name: Download the Windows artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.build.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          gh run download "$RUN_ID" -n Robot-vs-exMBO-windows.zip -D dist
+          test -f dist/Robot-vs-exMBO-windows.zip
+      - name: Attach the versioned zip to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          zip="Robot-vs-exMBO-windows-$TAG.zip"
+          mv dist/Robot-vs-exMBO-windows.zip "dist/$zip"
+          (cd dist && sha256sum "$zip" > "$zip.sha256")
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/Robot-vs-exMBO-windows.zip dist/Robot-vs-exMBO-windows.zip.sha256 --clobber
+            gh release upload "$TAG" "dist/$zip" "dist/$zip.sha256" --clobber
           else
             gh release create "$TAG" --title "$TAG" \
               --notes-file .github/windows-release-notes.md \
-              dist/Robot-vs-exMBO-windows.zip dist/Robot-vs-exMBO-windows.zip.sha256
+              "dist/$zip" "dist/$zip.sha256"
           fi
