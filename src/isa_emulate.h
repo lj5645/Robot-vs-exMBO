@@ -3,9 +3,10 @@
  * site; a stub calls isa_emulate with the guest's registers. Built with -mgeneral-regs-only and
  * no libc: it runs inside guest code and must leave the XMM/YMM registers untouched.
  *
- * The RCPPS/RSQRTPS/RCPSS/RSQRTSS kinds (#9) are never emulated here: their stubs are emitted as
- * machine code in isa_rewrite.c, because the exact result needs SSE arithmetic and this file must
- * not touch XMM. */
+ * The RCPPS/RSQRTPS/RCPSS/RSQRTSS kinds (#9) are never emulated here: this file runs inside guest
+ * code and must not touch XMM. Their stubs are emitted as machine code in isa_rewrite.c, and a
+ * short legacy site that cannot take a jmp runs from the int3 trap handler, where isa_emulate_fp
+ * (isa_rewrite.c) computes the same result on the interrupted thread's 16 XMM registers. */
 #ifndef EXMBO_ISA_EMULATE_H
 #define EXMBO_ISA_EMULATE_H
 #include <stdint.h>
@@ -20,7 +21,9 @@ enum { ISA_MOVBE_LOAD = 1, ISA_MOVBE_STORE, ISA_LZCNT, ISA_TZCNT, ISA_ANDN, ISA_
  * instruction after it, which runs in the stub. JMP_CHAIN: shorter, and the byte the jump takes
  * from the next instruction belongs to another RCP/RSQRT site, so the stub chains into that
  * site's stub. STUB_ONLY: that next site: its stub exists, its bytes are not patched. INT3: a
- * trap, never used for the RCP/RSQRT kinds. UNSUPPORTED: refused when its set is needed. */
+ * trap for the general kinds, and for a short legacy (3 or 4 byte, non-VEX) RCP/RSQRT site that
+ * cannot take a jmp: isa_emulate_fp runs it in the trap handler on the thread's XMM registers.
+ * UNSUPPORTED: refused when its set is needed. */
 enum { ISA_MODE_JMP = 0, ISA_MODE_JMP_RELOCATE, ISA_MODE_INT3, ISA_MODE_UNSUPPORTED, ISA_MODE_JMP_CHAIN, ISA_MODE_STUB_ONLY };
 /* How the copied instruction is made to run in the stub. */
 enum { ISA_RELOC_VERBATIM = 0, ISA_RELOC_IPREL, ISA_RELOC_JCC8, ISA_RELOC_JMP8, ISA_RELOC_REL32 };

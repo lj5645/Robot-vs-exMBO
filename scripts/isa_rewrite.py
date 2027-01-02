@@ -12,8 +12,9 @@ scan_segment decodes one executable segment with iced-x86 and classifies each si
 JMP (5+ bytes: a jump to a stub at the site), JMP_RELOCATE (shorter: the 5-byte jump also covers
 the instruction after it, which moves into the stub), JMP_CHAIN (4 bytes followed by another
 RCP/RSQRT site: the jump covers that site's first byte, so the stub chains into its stub),
-INT3 (trapped at run time; the general instruction kinds only) or UNSUPPORTED (an encoding the
-stubs cannot emulate). An RCP/RSQRT encoding is only code when the image's function table says so:
+INT3 (trapped at run time: the general instruction kinds, and a short legacy RCP/RSQRT encoding
+that isa_emulate_fp runs on the interrupted thread's XMM registers) or UNSUPPORTED (an encoding
+the stubs cannot emulate). An RCP/RSQRT encoding is only code when the image's function table says so:
 the .eh_frame records of the executable and of every linked module give each function's exact
 [start, end) range, and the site has to sit on an instruction boundary of a decode from its
 function's start. An encoding inside a function whose own decode never lands on it is data (an
@@ -439,7 +440,8 @@ def scan_segment(code, address, ranges=(), bounds=()):
     if ranges:
         # The sweep can walk into data and miss the code after it, so every function is decoded
         # from its own start as well; a site only it finds has no relocated successor (mode JMP,
-        # or UNSUPPORTED when it is short), which is safe: it is never dropped.
+        # or INT3 for a short RCP/RSQRT site, which runs from the trap handler; UNSUPPORTED for a
+        # short general-kind site), which is safe: it is never dropped.
         for start, stop in ranges:
             lo, hi = max(start, address), min(stop, end)
             if hi <= lo:
@@ -449,7 +451,7 @@ def scan_segment(code, address, ranges=(), bounds=()):
                 if kind is None or ins.ip in by_offset:
                     continue
                 site = site_of(ins, kind, code[ins.ip - address:ins.next_ip - address])
-                if site.mode == MODE_INT3:
+                if site.mode == MODE_INT3 and kind not in FP_KINDS:
                     site.mode = MODE_UNSUPPORTED
                 sites.append(site)
                 by_offset[site.offset] = site
@@ -473,9 +475,11 @@ def scan_segment(code, address, ranges=(), bounds=()):
                 site.data, site.mode = True, MODE_UNSUPPORTED
             else:
                 site.unproven, site.mode = True, MODE_UNSUPPORTED
-        if not (site.data or site.unproven) and site.mode == MODE_INT3:
-            # A trapped RCP/RSQRT site cannot be emulated exactly (the trap path carries no XMM
-            # state), so it must never be patched that way: fail loudly at load instead.
+        if (not (site.data or site.unproven) and site.mode == MODE_INT3
+                and (site.length not in (3, 4) or site.original[0] in (0xC4, 0xC5))):
+            # A trapped RCP/RSQRT site is only emulated exactly for a legacy 3- or 4-byte encoding
+            # (the trap handler has the thread's 16 XMM registers); a VEX site also clears bits
+            # 255:128, which no exception context carries: fail loudly at load instead.
             site.mode = MODE_UNSUPPORTED
     return sorted(sites, key=lambda s: s.offset)
 

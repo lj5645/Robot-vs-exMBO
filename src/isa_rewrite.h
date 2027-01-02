@@ -56,9 +56,27 @@ unsigned isa_site_set(const IsaSite *s);                 /* CPU_SET_* of the kin
  * fp_total but not in fp, so the caller does not advertise exact FP for a partial rewrite. */
 IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *stubs, unsigned sets);
 
-/* int3 at `address` (the CC byte): 1 when it is a rewritten INT3 site; regs updated, *next_rip = site + its length (4).
- * 0 otherwise, with regs and *next_rip untouched. */
-int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, uintptr_t *next_rip);
+/* The SSE state of the interrupted thread: the 16 XMM registers, 128 bits each (reg[i] holds
+ * xmm<i>, in the order the CPU stores them, lane 0 = bits 31:0), and its MXCSR. A signal handler
+ * starts with the host's default FP control word, not the thread's, so the trap path carries the
+ * interrupted MXCSR here too. A VEX instruction's clear of bits 255:128 is not represented: the
+ * scanners never leave a VEX RCP/RSQRT site trapped. */
+typedef struct { uint32_t reg[16][4]; uint32_t mxcsr; } IsaXmm;
+/* Runs a trapped RCP/RSQRT site (legacy scalar or packed encoding) on regs and the thread's SSE
+ * state: isa_emulate_fp computes the same exact 1/x / 1/sqrt(x) as the stubs — 1.0f/denom in SSE
+ * under xmm->mxcsr (the guest runs with MXCSR pinned to the console's 12-bit 0x9fc0), cut to
+ * ISA_FP_ESTIMATE_MASK — and writes the destination register; a scalar leaves bits 127:32 of the
+ * destination as they were (a register source's upper lanes are not copied into a legacy dst).
+ * The thread's MXCSR after the arithmetic (status flags included) is stored back into xmm->mxcsr;
+ * the caller's own MXCSR is restored before returning. Memory operands are read from the image as
+ * isa_emulate_set_image laid it out (RIP-relative: image + disp). `image` is the loaded image
+ * base for RIP-relative operands. */
+void isa_emulate_fp(const IsaSite *site, const IsaRegs *regs, IsaXmm *xmm, const unsigned char *image);
+/* int3 at `address` (the CC byte): 1 when it is a rewritten INT3 site; regs updated (and xmm, when
+ * the site is an RCP/RSQRT one; xmm is required for those and ignored otherwise), *next_rip = site
+ * + its length. 0 otherwise, with regs, xmm and *next_rip untouched (a trapped RCP/RSQRT site
+ * returns 0 when xmm is NULL: the caller could not hand over the thread's registers). */
+int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, IsaXmm *xmm, uintptr_t *next_rip);
 /* Site index whose stub holds rip, or -1. */
 int isa_rewrite_site_of_stub(const IsaTable *t, uintptr_t rip);
 /* "ISA: most executed sites:" then up to 10 lines "  0x<offset> <mnemonic> <hits>" (hits > 0 only),

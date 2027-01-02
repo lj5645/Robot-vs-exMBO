@@ -3,7 +3,9 @@
 //! Two families: MOVBE/LZCNT/BMI1/F16C (Haswell-only on Intel; the host without them jumps into a
 //! stub that runs `isa_emulate`), and RCPPS/RSQRTPS/RCPSS/RSQRTSS (the console's AMD approximations,
 //! which Intel computes with different low mantissa bits, so two online players drift apart, #9;
-//! their stubs compute the exact 1/x and 1/sqrt(x) from correctly rounded DIV and SQRT).
+//! their stubs compute the exact 1/x and 1/sqrt(x) from correctly rounded DIV and SQRT; a short
+//! legacy encoding that cannot carry a jmp or chain runs from an int3 trap, where isa_emulate_fp
+//! computes the same values on the interrupted thread's XMM registers).
 //!
 //! An RCP/RSQRT encoding is code only where the image's .eh_frame proves it (inside a function and
 //! on that function's own decode); inside a function whose decode never lands on it is `data`, and
@@ -119,6 +121,13 @@ fn is_vex(instruction: &iced_x86::Instruction) -> bool {
         instruction.mnemonic(),
         Mnemonic::Vrcpps | Mnemonic::Vrsqrtps | Mnemonic::Vrcpss | Mnemonic::Vrsqrtss
     )
+}
+
+/// Whether an RCP/RSQRT site can run from the int3 trap handler (`isa_emulate_fp`): only a legacy
+/// encoding of 3 or 4 bytes (a longer record takes a direct jmp). A VEX write also clears bits
+/// 255:128, which no exception context carries, so a VEX site is never trapped.
+fn fp_trappable(site: &Site) -> bool {
+    (site.length == 3 || site.length == 4) && !matches!(site.original[0], 0xc4 | 0xc5)
 }
 
 fn set_of(kind: u8) -> &'static str {
@@ -455,7 +464,8 @@ fn scan_segment(
     if !ranges.is_empty() {
         // The sweep can walk into data and miss the code after it, so every function is decoded
         // from its own start as well; a site only it finds has no relocated successor (mode JMP,
-        // or UNSUPPORTED when it is short), which is safe: it is never dropped.
+        // or INT3 for a short RCP/RSQRT site, which runs from the trap handler; UNSUPPORTED for a
+        // short general-kind site), which is safe: it is never dropped.
         for &(start, stop) in ranges {
             let lo = start.max(address);
             let hi = stop.min(end);
@@ -478,7 +488,7 @@ fn scan_segment(
                 let span = (instruction.ip() - address) as usize
                     ..(instruction.next_ip() - address) as usize;
                 let mut site = site_of(&instruction, kind, code.get(span).unwrap_or_default());
-                if site.mode == MODE_INT3 {
+                if site.mode == MODE_INT3 && !is_fp(site.kind) {
                     site.mode = MODE_UNSUPPORTED;
                 }
                 by_offset.insert(site.offset, sites.len());
@@ -511,9 +521,10 @@ fn scan_segment(
             }
             site.mode = MODE_UNSUPPORTED;
         }
-        if !site.data && !site.unproven && site.mode == MODE_INT3 {
-            // A trapped RCP/RSQRT site cannot be emulated exactly (the trap path carries no XMM
-            // state), so it must never be patched that way: fail loudly at load instead.
+        if !site.data && !site.unproven && site.mode == MODE_INT3 && !fp_trappable(site) {
+            // A trapped RCP/RSQRT site is only emulated exactly for a legacy 3- or 4-byte encoding
+            // (the trap handler has the thread's 16 XMM registers); a VEX site also clears bits
+            // 255:128, which no exception context carries: fail loudly at load instead.
             site.mode = MODE_UNSUPPORTED;
         }
     }
@@ -1105,6 +1116,44 @@ mod tests {
         );
         assert_eq!(site.mode, MODE_JMP_RELOCATE);
         assert_eq!(site.relocated_len, 2);
+    }
+
+    #[test]
+    fn short_fp_sites_are_trapped_only_when_legacy() {
+        // A 4-byte site whose successor is a branch target cannot move into a stub: `jmp +4`
+        // lands on the `xor` after each site. The legacy encodings stay INT3 (isa_emulate_fp runs
+        // them from the trap handler on the thread's XMM registers); a VEX encoding is refused,
+        // because its write also clears bits 255:128, which no exception context carries.
+        let suffix = [0x31u8, 0xc0, 0xc3]; // xor eax, eax ; ret
+        let cases: [(&[u8], u8, u8, u8, u8, u8); 5] = [
+            (&[0xf3, 0x0f, 0x53, 0xc1], KIND_RCPSS, 1, 0, 1, MODE_INT3),          // rcpss xmm0, xmm1
+            (&[0x45, 0x0f, 0x52, 0xc1], KIND_RSQRTPS, 4, 8, 9, MODE_INT3),        // rsqrtps xmm8, xmm9
+            (&[0xc5, 0xf8, 0x52, 0xc1], KIND_RSQRTPS, 4, 0, 1, MODE_UNSUPPORTED), // vrsqrtps xmm0, xmm1
+            (&[0xc5, 0xfa, 0x52, 0xc1], KIND_RSQRTSS, 1, 0, 1, MODE_UNSUPPORTED), // vrsqrtss xmm0, xmm0, xmm1
+            (&[0xc5, 0xfc, 0x52, 0xc1], KIND_RSQRTPS, 8, 0, 1, MODE_UNSUPPORTED), // vrsqrtps ymm0, ymm1
+        ];
+        for (bytes, kind, width, dst, src1, mode) in cases {
+            let mut code = vec![0xeb, 0x04];
+            code.extend_from_slice(bytes);
+            code.extend_from_slice(&suffix);
+            let sites = scan_segment(&code, 0, &[(0, code.len() as u64)], &[]).unwrap();
+            assert_eq!(sites.len(), 1);
+            let site = &sites[0];
+            assert_eq!(
+                (site.offset, site.length, site.kind, site.width, site.dst, site.src1, site.mode),
+                (2, 4, kind, width, dst, src1, mode),
+                "{:x?}",
+                bytes
+            );
+        }
+        // A 3-byte legacy site whose one-byte successor cannot be relocated stays trapped too.
+        let code = [0x0f, 0x52, 0x3f, 0x90, 0xc3]; // rsqrtps xmm7, [rdi] ; nop ; ret
+        let sites = scan_segment(&code, 0, &[(0, code.len() as u64)], &[]).unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            (sites[0].kind, sites[0].width, sites[0].dst, sites[0].mode),
+            (KIND_RSQRTPS, 4, 7, MODE_INT3)
+        );
     }
 
     /// A `.eh_frame` with one CIE (zR, pcrel sdata4) and one FDE per (start, size) pair.

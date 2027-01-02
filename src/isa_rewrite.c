@@ -1,4 +1,5 @@
 #include "isa_rewrite.h"
+#include <emmintrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,10 +83,10 @@ static size_t covered_bytes(const IsaSite *s) {
 }
 
 /* Field ranges of spec 4.4, plus what the patch writes: a 5-byte jmp needs a 5-byte site (mode 0)
- * or a relocated instruction (mode 1), an int3 site is 4 bytes, and every write stays inside the
- * image. The writer stores scale 0 without a memory operand, else iced's scale (1 when there is
- * no index). RCP/RSQRT records carry their lane count in width (1, 4 or 8) and the source
- * register in src1 (ISA_NO_REG when the source is the memory operand). */
+ * or a relocated instruction (mode 1), an int3 site for the general kinds is 4 bytes, and every
+ * write stays inside the image. The writer stores scale 0 without a memory operand, else iced's
+ * scale (1 when there is no index). RCP/RSQRT records carry their lane count in width (1, 4 or
+ * 8) and the source register in src1 (ISA_NO_REG when the source is the memory operand). */
 static int record_valid(const IsaSite *s, uint64_t image_size) {
     if (s->length < 3 || s->length > 15 || s->relocated_length > 15) return 0;
     if (!kind_valid(s->kind) || s->mode > ISA_MODE_STUB_ONLY) return 0;
@@ -124,7 +125,19 @@ static int record_valid(const IsaSite *s, uint64_t image_size) {
         if (s->width == 1 && s->src2 == ISA_NO_REG) return 0;
     }
     if (s->mode == ISA_MODE_JMP && s->length < JMP_BYTES) return 0;
-    if (s->mode == ISA_MODE_INT3 && s->length != 4) return 0;
+    if (s->mode == ISA_MODE_INT3) {
+        if (ISA_KIND_FP(s->kind)) {
+            /* A trapped RCP/RSQRT site runs in isa_emulate_fp on the thread's 16 XMM registers:
+             * only a legacy encoding of 3 or 4 bytes (a longer record takes a direct jmp). A VEX
+             * write also clears bits 255:128, which no exception context carries, and the 256-bit
+             * forms need eight 32-bit lanes this path does not emulate. */
+            if (s->length != 3 && s->length != 4) return 0;
+            if (s->original[0] == 0xc4 || s->original[0] == 0xc5) return 0;
+            if (s->width != 1 && s->width != 4) return 0;
+        } else if (s->length != 4) {
+            return 0;
+        }
+    }
     if (s->mode == ISA_MODE_JMP_RELOCATE &&
         (s->relocated_length == 0 || (size_t)s->length + s->relocated_length < JMP_BYTES))
         return 0;
@@ -545,6 +558,7 @@ IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *st
         if (s->mode == ISA_MODE_INT3) {
             patch_site(site, s, 0);
             report.int3++;
+            if (fp) report.fp++;
             report.rewritten++;
             continue;
         }
@@ -597,7 +611,62 @@ IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *st
 
 /* ---- int3 trap, stub lookup, report ---- */
 
-int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, uintptr_t *next_rip) {
+/* Keeps the low 12 fraction bits of every lane (see ISA_FP_ESTIMATE_MASK). */
+static __m128 estimate_mask(void) {
+    const uint32_t lanes[4] = {ISA_FP_ESTIMATE_MASK, ISA_FP_ESTIMATE_MASK, ISA_FP_ESTIMATE_MASK, ISA_FP_ESTIMATE_MASK};
+    return _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)(const void *)lanes));
+}
+
+static __m128 xmm_lanes(const IsaXmm *xmm, uint8_t reg) {
+    return _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)(const void *)xmm->reg[reg]));
+}
+
+static void xmm_store(IsaXmm *xmm, uint8_t reg, __m128 value) {
+    _mm_storeu_si128((__m128i *)(void *)xmm->reg[reg], _mm_castps_si128(value));
+}
+
+/* A short legacy RCP/RSQRT site that could not take a jmp (mode INT3) is executed here from the
+ * trap handler, where the interrupted thread's XMM registers are available. The arithmetic is the
+ * stubs' (emit_fp_stub): sqrt and DIV under the thread's MXCSR (the guest runs with it pinned to
+ * the console's 0x9fc0), then the result cut to ISA_FP_ESTIMATE_MASK, so a trapped site gives the
+ * same bits as a stub and as every other host. The handler's own MXCSR is not the thread's (Linux
+ * hands a signal handler the host default), so it is switched to xmm->mxcsr for the arithmetic
+ * and restored afterwards; the status word the arithmetic leaves behind stays in xmm->mxcsr. No
+ * AVX here: the file is baseline x86-64 SSE2, and a 256-bit site (VEX only) is never trapped
+ * (record_valid refuses it). */
+void isa_emulate_fp(const IsaSite *s, const IsaRegs *regs, IsaXmm *xmm, const unsigned char *image) {
+    if (s->width != 1 && s->width != 4) return;
+    int scalar = s->width == 1;
+    unsigned char *at;
+    if (s->mem_flags & ISA_MEM_RIP_RELATIVE) {
+        at = (unsigned char *)image + s->disp;
+    } else {
+        uint64_t address = (uint64_t)s->disp;
+        if (s->base != ISA_NO_REG) address += regs->gpr[s->base];
+        if (s->index != ISA_NO_REG) address += regs->gpr[s->index] * s->scale;
+        at = (unsigned char *)(uintptr_t)address;
+    }
+    const uint32_t saved_mxcsr = _mm_getcsr();
+    _mm_setcsr(xmm->mxcsr);
+    __m128 src;
+    if (s->src1 == ISA_NO_REG)    /* the memory operand: a scalar reads 4 bytes, packed 16 */
+        src = scalar ? _mm_load_ss((const float *)(const void *)at) : _mm_loadu_ps((const float *)(const void *)at);
+    else
+        src = xmm_lanes(xmm, s->src1);
+    __m128 ones = _mm_set1_ps(1.0f);
+    __m128 denom = src;
+    if (s->kind == ISA_RSQRTPS || s->kind == ISA_RSQRTSS) denom = scalar ? _mm_sqrt_ss(src) : _mm_sqrt_ps(src);
+    __m128 result = scalar ? _mm_div_ss(ones, denom) : _mm_div_ps(ones, denom);
+    result = _mm_and_ps(result, estimate_mask());
+    /* A legacy scalar write replaces only lane 0: bits 127:32 of the destination stay as they were
+     * (the stub's sqrtss/movss keep them too). A packed write replaces all four lanes. */
+    if (scalar) result = _mm_move_ss(xmm_lanes(xmm, s->dst), result);
+    xmm_store(xmm, s->dst, result);
+    xmm->mxcsr = _mm_getcsr();
+    _mm_setcsr(saved_mxcsr);
+}
+
+int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, IsaXmm *xmm, uintptr_t *next_rip) {
     if (!t || !t->image || address < (uintptr_t)t->image) return 0;
     uint64_t offset = address - (uintptr_t)t->image;
     uint32_t lo = 0, hi = t->count;
@@ -608,7 +677,12 @@ int isa_rewrite_trap(IsaTable *t, uintptr_t address, IsaRegs *regs, uintptr_t *n
     }
     if (lo == t->count || t->sites[lo].offset != offset) return 0;
     if (t->sites[lo].mode != ISA_MODE_INT3 || *(const unsigned char *)address != 0xcc) return 0;
-    isa_emulate(&t->sites[lo], regs);
+    if (ISA_KIND_FP(t->sites[lo].kind)) {
+        if (!xmm) return 0;   /* the caller has no thread XMM state to give: cannot run it exactly */
+        isa_emulate_fp(&t->sites[lo], regs, xmm, t->image);
+    } else {
+        isa_emulate(&t->sites[lo], regs);
+    }
     t->hits[lo]++;
     *next_rip = address + t->sites[lo].length;
     return 1;

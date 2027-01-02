@@ -165,10 +165,30 @@ class RcpRsqrtSiteTests(unittest.TestCase):
             self.assertEqual((a.mode, b.mode, b.reloc_kind, b.relocated),
                              (isa_rewrite.MODE_JMP_CHAIN, isa_rewrite.MODE_STUB_ONLY, isa_rewrite.RELOC_VERBATIM, b''), kind)
 
-    def test_a_site_that_cannot_be_rewritten_is_refused_not_trapped(self):
-        code = RSQRTPS_MEM + b'\x90' + RET   # 1-byte successor
+    def test_a_short_legacy_site_that_cannot_be_rewritten_is_trapped(self):
+        # rsqrtps xmm7, [rbx] (3 bytes) + one-byte nop: the jmp stub needs 5 bytes and the nop
+        # cannot move into it, so the site stays INT3 and isa_emulate_fp runs it from the trap
+        # handler on the thread's XMM registers.
+        code = RSQRTPS_MEM + b'\x90' + RET
         s, = isa_rewrite.scan_segment(code, 0, function(code))
-        self.assertEqual(s.mode, isa_rewrite.MODE_UNSUPPORTED)
+        self.assertEqual((s.mode, s.kind, s.length, s.width), (isa_rewrite.MODE_INT3, isa_rewrite.KIND_RSQRTPS, 3, 4))
+
+    def test_a_legacy_site_whose_successor_is_a_branch_target_is_trapped(self):
+        # jmp +4 lands on the xor: the 4-byte rcpss cannot relocate its successor, so it is trapped.
+        for encoding, expected in ((RCPSS_XMM0_XMM1, (isa_rewrite.KIND_RCPSS, 1, 0, 1)),
+                                   (bytes.fromhex('450f52c1'), (isa_rewrite.KIND_RSQRTPS, 4, 8, 9))):  # rsqrtps xmm8, xmm9
+            code = bytes.fromhex('eb04') + encoding + NOP2 + RET
+            s, = isa_rewrite.scan_segment(code, 0, function(code))
+            self.assertEqual((s.mode, s.length, s.kind, s.width, s.dst, s.src1),
+                             (isa_rewrite.MODE_INT3, 4, *expected), encoding.hex())
+
+    def test_a_short_vex_site_is_refused_not_trapped(self):
+        # A VEX write also clears bits 255:128 of the ymm register, which no exception context
+        # carries: the trap path cannot reproduce it, so the site is refused at load instead.
+        for encoding in (VRSQRTSS, VRSQRTPS_YMM):
+            code = bytes.fromhex('eb04') + encoding + NOP2 + RET
+            s, = isa_rewrite.scan_segment(code, 0, function(code))
+            self.assertEqual(s.mode, isa_rewrite.MODE_UNSUPPORTED, encoding.hex())
 
     def test_an_encoding_off_its_function_boundary_is_data(self):
         # Only the function table decides: an RCP/RSQRT encoding the enclosing function's own

@@ -411,16 +411,29 @@ static void isa_context_regs(CONTEXT *c, IsaRegs *regs, int to_context) {
     for (int i=0;i<16;++i) { if (to_context) *g[i]=regs->gpr[i]; else regs->gpr[i]=*g[i]; }
     if (to_context) c->EFlags=(DWORD)regs->rflags; else regs->rflags=c->EFlags;
 }
+/* CONTEXT <-> IsaXmm (the low 128 bits of xmm0-15 and the MXCSR; a trapped RCP/RSQRT site needs
+ * them, and the MXCSR is the interrupted thread's: the handler's own is not guaranteed to be). */
+static void isa_context_xmm(CONTEXT *c, IsaXmm *xmm, int to_context) {
+    for (int i=0;i<16;++i) {
+        if (to_context) memcpy(&c->FltSave.XmmRegisters[i],xmm->reg[i],16);
+        else memcpy(xmm->reg[i],&c->FltSave.XmmRegisters[i],16);
+    }
+    if (to_context) { c->MxCsr=xmm->mxcsr; c->FltSave.MxCsr=xmm->mxcsr; }
+    else xmm->mxcsr=c->MxCsr;
+}
 static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
     if (code==EXCEPTION_BREAKPOINT && isa_table) {
         /* An int3 ISA site: emulated here; any other breakpoint goes on to the report below. */
         IsaRegs regs;
+        IsaXmm xmm;
         uintptr_t rip;
         isa_context_regs(info->ContextRecord,&regs,0);
-        if (isa_rewrite_trap(isa_table,(uintptr_t)record->ExceptionAddress,&regs,&rip)) {
+        isa_context_xmm(info->ContextRecord,&xmm,0);
+        if (isa_rewrite_trap(isa_table,(uintptr_t)record->ExceptionAddress,&regs,&xmm,&rip)) {
             isa_context_regs(info->ContextRecord,&regs,1);
+            isa_context_xmm(info->ContextRecord,&xmm,1);
             info->ContextRecord->Rip=(DWORD64)rip;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -599,14 +612,31 @@ static void fault(int sig, siginfo_t *info, void *context) {
 #endif
     if (sig == SIGTRAP && isa_table) {
         /* An int3 ISA site (RIP is past the CC byte); any other trap ends in the report below. */
-        greg_t *g = ((ucontext_t *)context)->uc_mcontext.gregs;
+        ucontext_t *trap_uc = (ucontext_t *)context;
+        greg_t *g = trap_uc->uc_mcontext.gregs;
         IsaRegs regs;
+        IsaXmm xmm;
         uintptr_t rip;
         for (int i = 0; i < 16; ++i) regs.gpr[i] = (uint64_t)g[isa_gregs[i]];
         regs.rflags = (uint64_t)g[REG_EFL];
-        if (isa_rewrite_trap(isa_table, (uintptr_t)g[REG_RIP] - 1, &regs, &rip)) {
+        /* The interrupted thread's xmm0-15 and MXCSR, for a trapped RCP/RSQRT site (isa_emulate_fp).
+         * glibc keeps them in the fpstate as _xmm[16], 16 bytes each, and mxcsr: the kernel hands a
+         * signal handler the host's default FP control word, so the thread's own has to come from
+         * here. Kernel-sent frames always carry the fpstate, a handler called without one leaves
+         * fp == NULL and a trapped FP site is refused (returns 0) rather than run without its
+         * registers. isa_emulate_fp leaves the status word of the arithmetic in xmm.mxcsr. */
+        fpregset_t fp = trap_uc->uc_mcontext.fpregs;
+        if (fp) {
+            memcpy(xmm.reg, fp->_xmm, sizeof xmm.reg);
+            xmm.mxcsr = fp->mxcsr;
+        }
+        if (isa_rewrite_trap(isa_table, (uintptr_t)g[REG_RIP] - 1, &regs, fp ? &xmm : NULL, &rip)) {
             for (int i = 0; i < 16; ++i) g[isa_gregs[i]] = (greg_t)regs.gpr[i];
             g[REG_EFL] = (greg_t)regs.rflags;
+            if (fp) {
+                memcpy(fp->_xmm, xmm.reg, sizeof xmm.reg);
+                fp->mxcsr = xmm.mxcsr;
+            }
             g[REG_RIP] = (greg_t)rip;
             return;
         }

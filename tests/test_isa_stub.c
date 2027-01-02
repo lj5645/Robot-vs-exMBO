@@ -197,6 +197,17 @@ static const uint8_t FG_CODE[] = {0xc5, 0xf8, 0x10, 0x22, 0xc5, 0xda, 0x53, 0x1f
  * vmovups [rsi],xmm3; ret  -> the second site starts where the first site's jump runs into it */
 static const uint8_t FH_CODE[] = {0xf3, 0x0f, 0x10, 0x17, 0xc5, 0xf8, 0x10, 0x22, 0x0f, 0x52, 0xca,
                                   0xc5, 0xda, 0x52, 0xd9, 0xc5, 0xf8, 0x11, 0x1e, 0xc3};
+/* Trapped RCP/RSQRT sites (mode INT3): legacy encodings the scanners leave for the trap handler,
+ * where isa_emulate_fp runs them on the interrupted thread's XMM registers. */
+enum { TM = 0x280, TN = 0x2a0, TO = 0x2c0, TP = 0x2e0 };
+/* movups xmm0,[rdx]; rcpss xmm0,[rdi]; movups [rsi],xmm0; ret  -> site at TM+3 (4 bytes, mem src) */
+static const uint8_t TM_CODE[] = {0x0f, 0x10, 0x02, 0xf3, 0x0f, 0x53, 0x07, 0x0f, 0x11, 0x06, 0xc3};
+/* rcpps xmm0,[rdi+0x10]; movups [rsi],xmm0; ret  -> site at TN (4 bytes, disp8 memory source) */
+static const uint8_t TN_CODE[] = {0x0f, 0x53, 0x47, 0x10, 0x0f, 0x11, 0x06, 0xc3};
+/* push 1; pop rcx; rcpps xmm0,[rdi+rcx*4]; movups [rsi],xmm0; ret  -> site at TO+3 (4 bytes, SIB) */
+static const uint8_t TO_CODE[] = {0x6a, 0x01, 0x59, 0x0f, 0x53, 0x04, 0x8f, 0x0f, 0x11, 0x06, 0xc3};
+/* movups xmm9,[rdi]; rsqrtps xmm8,xmm9; movups [rsi],xmm8; ret  -> site at TP+4 (4 bytes, REX) */
+static const uint8_t TP_CODE[] = {0x44, 0x0f, 0x10, 0x0f, 0x45, 0x0f, 0x52, 0xc1, 0x44, 0x0f, 0x11, 0x06, 0xc3};
 
 typedef void (*FpSnippet)(const float *in, float *out, const float *pre);
 
@@ -259,6 +270,26 @@ static IsaTable *fp_table(void) {
     s[8] = fp_site(FH + 11, 4, ISA_RSQRTSS, 1, 3, 1, 4);         /* ...this site, which is stub-only */
     s[8].mode = ISA_MODE_STUB_ONLY;
     return table_of(s, 9);
+}
+
+/* Trapped RCP/RSQRT sites: FA's legacy scalar site and FB's 3-byte legacy packed site (here left
+ * as INT3, where fp_table() relocates them) plus TM..TP. Every one is a legacy 3- or 4-byte
+ * encoding, so one int3 each and isa_emulate_fp does the work. */
+static IsaTable *fp_trap_table(void) {
+    IsaSite s[6];
+    s[0] = fp_site(FA + 7, 4, ISA_RSQRTSS, 1, 0, 1, 0);
+    s[0].mode = ISA_MODE_INT3;
+    s[1] = fp_mem(fp_site(FB, 3, ISA_RSQRTPS, 4, 7, ISA_NO_REG, ISA_NO_REG), 7, ISA_NO_REG, 0, 0, 0);
+    s[1].mode = ISA_MODE_INT3;
+    s[2] = fp_mem(fp_site(TM + 3, 4, ISA_RCPSS, 1, 0, ISA_NO_REG, 0), 7, ISA_NO_REG, 0, 0, 0);
+    s[2].mode = ISA_MODE_INT3;
+    s[3] = fp_mem(fp_site(TN, 4, ISA_RCPPS, 4, 0, ISA_NO_REG, ISA_NO_REG), 7, ISA_NO_REG, 0, 0x10, 0);
+    s[3].mode = ISA_MODE_INT3;
+    s[4] = fp_mem(fp_site(TO + 3, 4, ISA_RCPPS, 4, 0, ISA_NO_REG, ISA_NO_REG), 7, 1, 4, 0, 0);
+    s[4].mode = ISA_MODE_INT3;
+    s[5] = fp_site(TP + 4, 4, ISA_RSQRTPS, 4, 8, 9, ISA_NO_REG);
+    s[5].mode = ISA_MODE_INT3;
+    return table_of(s, 6);
 }
 
 /* sqrtss itself, without libm (sqrtf would keep errno handling and need -lm). */
@@ -622,10 +653,16 @@ static LONG WINAPI trap_handler(EXCEPTION_POINTERS *info) {
     IsaRegs regs;
     for (int i = 0; i < 16; i++) regs.gpr[i] = *gpr[i];
     regs.rflags = c->EFlags;
+    IsaXmm xmm;
+    for (int i = 0; i < 16; i++) memcpy(xmm.reg[i], &c->FltSave.XmmRegisters[i], 16);
+    xmm.mxcsr = c->MxCsr;
     uintptr_t rip;
-    if (!isa_rewrite_trap(trap_table, (uintptr_t)info->ExceptionRecord->ExceptionAddress, &regs, &rip))
+    if (!isa_rewrite_trap(trap_table, (uintptr_t)info->ExceptionRecord->ExceptionAddress, &regs, &xmm, &rip))
         return EXCEPTION_CONTINUE_SEARCH;
     for (int i = 0; i < 16; i++) *gpr[i] = regs.gpr[i];
+    for (int i = 0; i < 16; i++) memcpy(&c->FltSave.XmmRegisters[i], xmm.reg[i], 16);
+    c->MxCsr = xmm.mxcsr;
+    c->FltSave.MxCsr = xmm.mxcsr;
     c->EFlags = (DWORD)regs.rflags;
     c->Rip = rip;
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -643,9 +680,19 @@ static void trap_handler(int sig, siginfo_t *info, void *context) {
     IsaRegs regs;
     for (int i = 0; i < 16; i++) regs.gpr[i] = (uint64_t)g[index[i]];
     regs.rflags = (uint64_t)g[REG_EFL];
+    IsaXmm xmm;
+    fpregset_t fp = uc->uc_mcontext.fpregs;
+    if (fp) {
+        memcpy(xmm.reg, fp->_xmm, sizeof xmm.reg);
+        xmm.mxcsr = fp->mxcsr;
+    }
     uintptr_t rip;
-    if (!isa_rewrite_trap(trap_table, (uintptr_t)g[REG_RIP] - 1, &regs, &rip)) abort();
+    if (!isa_rewrite_trap(trap_table, (uintptr_t)g[REG_RIP] - 1, &regs, fp ? &xmm : NULL, &rip)) abort();
     for (int i = 0; i < 16; i++) g[index[i]] = (greg_t)regs.gpr[i];
+    if (fp) {
+        memcpy(fp->_xmm, xmm.reg, sizeof xmm.reg);
+        fp->mxcsr = xmm.mxcsr;
+    }
     g[REG_EFL] = (greg_t)regs.rflags;
     g[REG_RIP] = (greg_t)rip;
 }
@@ -677,13 +724,18 @@ static void test_trap_unknown_address(void) {
     IsaTable *t = snippet_table();
     isa_rewrite_apply(t, image, stubs, 0xffffffffu);
     IsaRegs regs, before;
+    IsaXmm xmm, xmm_before;
     for (int i = 0; i < 16; i++) regs.gpr[i] = 0x1111111111111111ull * (uint64_t)(i + 1);
     regs.rflags = 0x202;
     before = regs;
+    for (int r = 0; r < 16; r++)
+        for (int i = 0; i < 4; i++) xmm.reg[r][i] = 0x01010101u * (unsigned)(4 * r + i + 1);
+    xmm.mxcsr = 0x1f80u;
+    xmm_before = xmm;
     uintptr_t rip = 0x1234;
-    assert(isa_rewrite_trap(t, (uintptr_t)image + 0x3ff, &regs, &rip) == 0);
-    assert(memcmp(&regs, &before, sizeof regs) == 0 && rip == 0x1234);
-    assert(isa_rewrite_trap(NULL, (uintptr_t)image + S4, &regs, &rip) == 0);
+    assert(isa_rewrite_trap(t, (uintptr_t)image + 0x3ff, &regs, &xmm, &rip) == 0);
+    assert(memcmp(&regs, &before, sizeof regs) == 0 && memcmp(&xmm, &xmm_before, sizeof xmm) == 0 && rip == 0x1234);
+    assert(isa_rewrite_trap(NULL, (uintptr_t)image + S4, &regs, &xmm, &rip) == 0);
 }
 
 static void test_site_of_stub(void) {
@@ -761,6 +813,343 @@ enum { HEADER_SIZE = 72, RECORD0 = HEADER_SIZE, RECORD1 = HEADER_SIZE + 64, RECO
        R_DST = 12, R_SRC1 = 13, R_MEM_SLOT = 15, R_BASE = 16, R_SCALE = 18, R_MEM_FLAGS = 19,
        R_RELOC_KIND = 20, R_RELOC_AT = 21, R_RELOCATED_LEN = 47, R_RELOCATED = 48,
        H_SEEN = 56, H_DATA = 60, H_UNPROVEN = 64 };
+
+/* ---- trapped RCP/RSQRT sites (isa_emulate_fp, mode INT3) ---- */
+
+/* isa_emulate_fp directly: the stubs' exact values on the same inputs, for a register source and a
+ * memory source of each form; a scalar site leaves bits 127:32 of the destination as they were. */
+static void test_fp_trap_emulate_direct(void) {
+    uint32_t *inputs = malloc((1u << 21) * sizeof *inputs);
+    assert(inputs != NULL);
+    unsigned n = fp_inputs(inputs, 1u << 21);
+    const IsaSite rcpss_r = fp_site(0, 4, ISA_RCPSS, 1, 0, 1, 0);       /* rcpss xmm0, xmm1 */
+    const IsaSite rsqrtss_m = fp_mem(fp_site(0, 4, ISA_RSQRTSS, 1, 0, ISA_NO_REG, 0), 7, ISA_NO_REG, 0, 0, 0);
+    const IsaSite rsqrtps_r = fp_site(0, 4, ISA_RSQRTPS, 4, 8, 9, ISA_NO_REG);   /* rsqrtps xmm8, xmm9 */
+    const IsaSite rcpps_m = fp_mem(fp_site(0, 4, ISA_RCPPS, 4, 2, ISA_NO_REG, ISA_NO_REG), 7, ISA_NO_REG, 0, 0, 0);
+    _Alignas(16) float mem[8];
+    for (int lane = 4; lane < 8; lane++) mem[lane] = 0.25f * (float)(lane - 3);
+    IsaRegs regs;
+    memset(&regs, 0, sizeof regs);
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t v = inputs[k];
+        float x;
+        memcpy(&x, &v, 4);
+        memcpy(&mem[0], &v, 4);
+        for (int lane = 1; lane < 4; lane++) mem[lane] = 0.75f * (float)(lane + (int)(k % 7));
+        regs.gpr[7] = (uint64_t)(uintptr_t)mem;
+        {   /* scalar register source: rcpss xmm0, xmm1 */
+            IsaXmm xmm;
+            memset(&xmm, 0, sizeof xmm);
+            xmm.mxcsr = mxcsr_get();
+            xmm.reg[1][0] = v;
+            for (int lane = 1; lane < 4; lane++) xmm.reg[0][lane] = 0x40400000u + (uint32_t)lane;
+            for (int lane = 1; lane < 4; lane++) xmm.reg[1][lane] = 0x40a00000u;   /* upper source lanes */
+            isa_emulate_fp(&rcpss_r, &regs, &xmm, image);
+            assert(xmm.reg[0][0] == bits_of(ref_rcp(x)));
+            for (int lane = 1; lane < 4; lane++) assert(xmm.reg[0][lane] == 0x40400000u + (uint32_t)lane);
+            assert(xmm.reg[1][0] == v && xmm.reg[1][1] == 0x40a00000u);
+        }
+        {   /* scalar memory source: rsqrtss xmm0, [rdi] */
+            IsaXmm xmm;
+            memset(&xmm, 0, sizeof xmm);
+            xmm.mxcsr = mxcsr_get();
+            for (int lane = 1; lane < 4; lane++) xmm.reg[0][lane] = 0x3f800000u * (uint32_t)(lane + 1);
+            isa_emulate_fp(&rsqrtss_m, &regs, &xmm, image);
+            assert(xmm.reg[0][0] == bits_of(ref_rsqrt(x)));
+            for (int lane = 1; lane < 4; lane++) assert(xmm.reg[0][lane] == 0x3f800000u * (uint32_t)(lane + 1));
+            for (int reg = 1; reg < 16; reg++)
+                for (int lane = 0; lane < 4; lane++) assert(xmm.reg[reg][lane] == 0);
+        }
+        {   /* packed register source: rsqrtps xmm8, xmm9 */
+            IsaXmm xmm;
+            uint32_t source[4];
+            memset(&xmm, 0, sizeof xmm);
+            xmm.mxcsr = mxcsr_get();
+            for (int lane = 0; lane < 4; lane++) {
+                memcpy(&source[lane], &mem[lane], 4);
+                xmm.reg[9][lane] = source[lane];
+            }
+            xmm.reg[8][0] = 0x11111111u;                 /* overwritten by all four lanes */
+            isa_emulate_fp(&rsqrtps_r, &regs, &xmm, image);
+            for (int lane = 0; lane < 4; lane++) assert(xmm.reg[8][lane] == bits_of(ref_rsqrt(mem[lane])));
+            for (int lane = 0; lane < 4; lane++) assert(xmm.reg[9][lane] == source[lane]);
+        }
+        {   /* packed memory source: rcpps xmm2, [rdi] */
+            IsaXmm xmm;
+            memset(&xmm, 0, sizeof xmm);
+            xmm.mxcsr = mxcsr_get();
+            isa_emulate_fp(&rcpps_m, &regs, &xmm, image);
+            for (int lane = 0; lane < 4; lane++) assert(xmm.reg[2][lane] == bits_of(ref_rcp(mem[lane])));
+            assert(xmm.reg[3][0] == 0 && xmm.reg[1][0] == 0);
+        }
+    }
+    free(inputs);
+}
+
+/* The trapped scalar snippets through the real int3 handler, 4096 inputs each. */
+static void fp_trap_sweep_scalar(uint64_t offset, uint8_t kind, const char *name) {
+    FpSnippet fn = (FpSnippet)(void *)(image + offset);
+    uint32_t inputs[4096];
+    unsigned n = fp_inputs(inputs, 4096);
+    _Alignas(16) float in[8] = {0}, pre[8], got[8];
+    for (unsigned k = 0; k < n; k++) {
+        memcpy(&in[0], &inputs[k], 4);
+        pre[0] = in[0];
+        for (int i = 1; i < 4; i++) pre[i] = (float)(i * 0.5 + 2.0);
+        fn(in, got, pre);
+        float want[4];
+        want[0] = kind == ISA_RSQRTSS ? ref_rsqrt(in[0]) : ref_rcp(in[0]);
+        for (int i = 1; i < 4; i++) want[i] = pre[i];
+        for (int i = 0; i < 4; i++)
+            if (bits_of(got[i]) != bits_of(want[i])) {
+                fprintf(stderr, "%s: input %08x lane %d got %08x want %08x\n", name, inputs[k], i, bits_of(got[i]),
+                        bits_of(want[i]));
+                assert(0);
+            }
+    }
+}
+
+static void test_fp_trap_scalar_via_handler(void) {
+    reset_region();
+    IsaTable *t = fp_trap_table();
+    IsaReport r = isa_rewrite_apply(t, image, stubs, CPU_SET_FPEXACT);
+    assert(r.rewritten == 6 && r.int3 == 6 && r.fp == 6 && r.fp_total == 6 && r.skipped == 0 && r.mismatch == 0);
+    assert(image[FA + 7] == 0xcc && image[TM + 3] == 0xcc && image[FB] == 0xcc);
+    trap_table = t;
+    install_trap_handler();
+    fp_trap_sweep_scalar(FA, ISA_RSQRTSS, "rsqrtss legacy int3");
+    fp_trap_sweep_scalar(TM, ISA_RCPSS, "rcpss legacy int3");
+    assert(t->hits[0] == 4096 && t->hits[2] == 4096);
+}
+
+static void test_fp_trap_packed_via_handler(void) {
+    reset_region();
+    IsaTable *t = fp_trap_table();
+    isa_rewrite_apply(t, image, stubs, CPU_SET_FPEXACT);
+    trap_table = t;
+    install_trap_handler();
+    _Alignas(16) float fin[16], out[8], pre[8] = {9, 9, 9, 9, 9, 9, 9, 9};
+    for (int i = 0; i < 16; i++) fin[i] = 0.5f * (float)(i + 1);
+    /* FB: rsqrtps xmm7, [rdi] (3-byte legacy site, base rdi) */
+    ((FpSnippet)(void *)(image + FB))(fin, out, pre);
+    for (int i = 0; i < 4; i++) assert(bits_of(out[i]) == bits_of(ref_rsqrt(fin[i])));
+    /* TN: rcpps xmm0, [rdi+0x10] -> fin[4..7] */
+    ((FpSnippet)(void *)(image + TN))(fin, out, NULL);
+    for (int i = 0; i < 4; i++) assert(bits_of(out[i]) == bits_of(ref_rcp(fin[4 + i])));
+    /* TO: rcpps xmm0, [rdi+rcx*4] with rcx = 1 -> fin[1..4] */
+    ((FpSnippet)(void *)(image + TO))(fin, out, NULL);
+    for (int i = 0; i < 4; i++) assert(bits_of(out[i]) == bits_of(ref_rcp(fin[1 + i])));
+    /* TP: rsqrtps xmm8, xmm9 (REX high registers) */
+    ((FpSnippet)(void *)(image + TP))(fin, out, NULL);
+    for (int i = 0; i < 4; i++) assert(bits_of(out[i]) == bits_of(ref_rsqrt(fin[i])));
+    assert(t->hits[1] == 1 && t->hits[3] == 1 && t->hits[4] == 1 && t->hits[5] == 1);
+}
+
+/* The trap path honours the guest's MXCSR too (FTZ + DAZ in 0x9fc0 flush a denormal operand), so
+ * the agreement between two hosts rests on the identical value and not on the arithmetic alone. */
+static void test_fp_trap_mxcsr_sensitivity(void) {
+    reset_region();
+    IsaTable *t = fp_trap_table();
+    isa_rewrite_apply(t, image, stubs, CPU_SET_FPEXACT);
+    trap_table = t;
+    install_trap_handler();
+    FpSnippet fn = (FpSnippet)(void *)(image + FA);          /* rsqrtss legacy, trapped */
+    const uint32_t denormal = 0x00000001u;
+    _Alignas(16) float in[4] = {0, 0, 0, 0}, got[4], pre[4] = {0, 1.0f, 2.0f, 3.0f};
+    memcpy(&in[0], &denormal, 4);
+    const uint32_t saved = mxcsr_get();
+    mxcsr_set(0x9fc0u);
+    fn(in, got, pre);
+    const uint32_t guest = bits_of(got[0]);
+    mxcsr_set(0x1f80u);
+    fn(in, got, pre);
+    const uint32_t host = bits_of(got[0]);
+    mxcsr_set(saved);
+    assert(guest == 0x7f800000u);
+    assert(host != guest);
+    assert(host == bits_of(ref_rsqrt(in[0])));
+}
+
+/* A trapped RCP/RSQRT site without the thread's XMM state is refused, not guessed; a general-kind
+ * int3 site still runs without any XMM state. */
+static void test_fp_trap_needs_xmm(void) {
+    reset_region();
+    IsaTable *t = fp_trap_table();
+    isa_rewrite_apply(t, image, stubs, CPU_SET_FPEXACT);
+    IsaRegs regs, before;
+    memset(&regs, 0, sizeof regs);
+    regs.gpr[7] = (uint64_t)(uintptr_t)image;
+    before = regs;
+    uintptr_t rip = 0x1234;
+    assert(isa_rewrite_trap(t, (uintptr_t)image + TN, &regs, NULL, &rip) == 0);
+    assert(memcmp(&regs, &before, sizeof regs) == 0 && rip == 0x1234 && t->hits[3] == 0);
+    reset_region();
+    IsaTable *st = snippet_table();
+    isa_rewrite_apply(st, image, stubs, 0xffffffffu);
+    IsaRegs sregs;
+    memset(&sregs, 0, sizeof sregs);
+    sregs.gpr[7] = 0x1000;
+    uintptr_t srip = 0;
+    assert(isa_rewrite_trap(st, (uintptr_t)image + S4, &sregs, NULL, &srip) == 1);
+    assert(sregs.gpr[0] == 19 && srip == (uintptr_t)image + S4 + 4 && st->hits[4] == 1);
+}
+
+/* The trap handler moves only the 16 low bytes of each XMM register: the other vector registers and,
+ * for a legacy write, bits 255:128 of the destination's YMM survive the trapped site. */
+static void test_fp_trap_preserves_ymm(void) {
+    reset_region();
+    IsaTable *t = fp_trap_table();
+    isa_rewrite_apply(t, image, stubs, CPU_SET_FPEXACT);
+    trap_table = t;
+    install_trap_handler();
+    unsigned char pattern[512], ymm[512];
+    for (int i = 0; i < 512; i++) pattern[i] = (unsigned char)(i * 41 + 3);
+    memcpy(ymm, pattern, sizeof ymm);
+    _Alignas(16) float in[4] = {0.5f, 2.0f, 8.0f, 32.0f}, out[8] = {0};
+    const float *inp = in;
+    float *outp = out;
+    void *fn = image + TP;                   /* movups xmm9,[rdi]; rsqrtps xmm8,xmm9; movups [rsi],xmm8 */
+    __asm__ volatile(YMM_ALL(YMM_LOAD)
+                     "leaq -128(%%rsp), %%rsp\n\tcall *%%rax\n\tleaq 128(%%rsp), %%rsp\n\t"
+                     YMM_ALL(YMM_STORE)
+                     : "+a"(fn), "+D"(inp), "+S"(outp)
+                     : "b"(ymm)
+                     : "rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3",
+                       "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13",
+                       "xmm14", "xmm15");
+    for (int reg = 0; reg < 16; reg++) {
+        if (reg != 8 && reg != 9) assert(memcmp(ymm + 32 * reg, pattern + 32 * reg, 32) == 0);
+        assert(memcmp(ymm + 32 * reg + 16, pattern + 32 * reg + 16, 16) == 0);
+    }
+    uint32_t lanes[4], want[4];
+    for (int i = 0; i < 4; i++) {
+        memcpy(&lanes[i], &in[i], 4);
+        want[i] = bits_of(ref_rsqrt(in[i]));
+    }
+    assert(memcmp(ymm + 32 * 9, lanes, 16) == 0);        /* movups xmm9,[rdi] */
+    assert(memcmp(ymm + 32 * 8, want, 16) == 0);         /* rsqrtps xmm8,xmm9 */
+    for (int i = 0; i < 4; i++) assert(bits_of(out[i]) == bits_of(ref_rsqrt(in[i])));
+}
+
+static void test_fp_trap_changed_bytes_refused(void) {
+    reset_region();
+    image[TN + 1] = 0x51;                                /* rcpps xmm0,[rdi+0x10] -> sqrtps */
+    IsaTable *t = fp_trap_table();
+    IsaReport r = isa_rewrite_apply(t, image, stubs, CPU_SET_FPEXACT);
+    assert(r.mismatch == 1 && r.fp == 5 && r.fp_total == 6 && r.rewritten == 5 && r.int3 == 5);
+    assert(image[TN] == 0x0f);                           /* never patched */
+}
+
+/* A one-record G3ISA4 table written to a temp file and loaded: NULL when the loader refuses it. */
+static IsaTable *load_single(const IsaSite *site, uint32_t unsupported, uint32_t seen) {
+    unsigned char table[HEADER_SIZE + 64];
+    memset(table, 0, sizeof table);
+    memcpy(table, "G3ISA4\0\0", 8);
+    uint64_t image_size = PAGE;
+    uint32_t count = 1;
+    memcpy(table + 8, &image_size, 8);
+    memcpy(table + 48, &count, 4);
+    memcpy(table + 52, &unsupported, 4);
+    memcpy(table + 56, &seen, 4);
+    memcpy(table + HEADER_SIZE, site, sizeof *site);
+    const char *dir = getenv("TMPDIR");
+    if (!dir) dir = getenv("TEMP");
+    if (!dir) dir = "/tmp";
+    char path[512];
+    snprintf(path, sizeof path, "%s/sanctuary-isa-load-test.bin", dir);
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(table, 1, sizeof table, f) == sizeof table);
+    assert(fclose(f) == 0);
+    IsaTable *t = isa_table_load(path);
+    remove(path);
+    return t;
+}
+
+/* Trapped RCP/RSQRT records: only a legacy 3- or 4-byte encoding is accepted (isa_emulate_fp runs
+ * it on the thread's 16 XMM registers); VEX, 5 bytes, 256-bit lanes and general-kind 3-byte int3
+ * records are refused at load. */
+static void test_table_load_trapped_fp(void) {
+    IsaSite s;
+    memset(&s, 0, sizeof s);
+    s.base = ISA_NO_REG;
+    s.index = ISA_NO_REG;
+    /* accepted: rcpss xmm0, xmm1 (legacy, 4 bytes) */
+    s.offset = 0x10;
+    s.length = 4;
+    s.kind = ISA_RCPSS;
+    s.width = 1;
+    s.mode = ISA_MODE_INT3;
+    s.dst = 0;
+    s.src1 = 1;
+    s.src2 = 0;
+    memcpy(s.original, "\xf3\x0f\x53\xc1", 4);
+    IsaTable *t = load_single(&s, 0, 1);
+    assert(t != NULL && t->count == 1 && t->fp_live == 1 && t->fp_unsupported == 0);
+    free(t->sites);
+    free(t->hits);
+    free(t);
+    /* accepted: rsqrtps xmm7, [rdi] (legacy, 3 bytes, memory source) */
+    memset(&s, 0, sizeof s);
+    s.index = ISA_NO_REG;
+    s.offset = 0x20;
+    s.length = 3;
+    s.kind = ISA_RSQRTPS;
+    s.width = 4;
+    s.mode = ISA_MODE_INT3;
+    s.dst = 7;
+    s.src1 = ISA_NO_REG;
+    s.src2 = ISA_NO_REG;
+    s.mem_slot = ISA_MEM_SRC;
+    s.base = 7;
+    memcpy(s.original, "\x0f\x52\x3f", 3);
+    t = load_single(&s, 0, 1);
+    assert(t != NULL && t->fp_live == 1);
+    free(t->sites);
+    free(t->hits);
+    free(t);
+    /* refused: vrsqrtps xmm0, xmm1 (VEX: also clears bits 255:128, not in an exception context) */
+    s.offset = 0x30;
+    s.length = 4;
+    s.kind = ISA_RSQRTPS;
+    s.width = 4;
+    s.dst = 0;
+    s.src1 = 1;
+    s.src2 = ISA_NO_REG;
+    s.mem_slot = ISA_MEM_NONE;
+    s.base = ISA_NO_REG;
+    memcpy(s.original, "\xc5\xf8\x52\xc1", 4);
+    assert(load_single(&s, 0, 1) == NULL);
+    /* refused: a 5-byte legacy rcpss (a 5-byte record takes a direct jmp) */
+    s.length = 5;
+    s.kind = ISA_RCPSS;
+    s.width = 1;
+    s.src1 = 9;
+    s.src2 = 0;
+    memcpy(s.original, "\xf3\x41\x0f\x53\xc1", 5);
+    assert(load_single(&s, 0, 1) == NULL);
+    /* refused: 256-bit lanes have no trapped encoding */
+    s.length = 4;
+    s.kind = ISA_RSQRTPS;
+    s.width = 8;
+    s.src1 = 1;
+    s.src2 = ISA_NO_REG;
+    memcpy(s.original, "\x0f\x52\xc1\x90", 4);
+    assert(load_single(&s, 0, 1) == NULL);
+    /* refused: a general-kind int3 site is still exactly 4 bytes */
+    memset(&s, 0, sizeof s);
+    s.base = ISA_NO_REG;
+    s.index = ISA_NO_REG;
+    s.offset = 0x40;
+    s.length = 3;
+    s.kind = ISA_LZCNT;
+    s.width = 32;
+    s.mode = ISA_MODE_INT3;
+    s.dst = 0;
+    s.src1 = 1;
+    memcpy(s.original, "\xf3\x0f\xbd\xc1", 4);
+    assert(load_single(&s, 0, 0) == NULL);
+}
 
 /* Last: each rejection prints one "ISA: ..." line on stderr. */
 static void test_table_load_rejects(const char *path) {
@@ -857,6 +1246,10 @@ int main(int argc, char **argv) {
     }
     memcpy(pristine + FG, FG_CODE, sizeof FG_CODE);
     memcpy(pristine + FH, FH_CODE, sizeof FH_CODE);
+    memcpy(pristine + TM, TM_CODE, sizeof TM_CODE);
+    memcpy(pristine + TN, TN_CODE, sizeof TN_CODE);
+    memcpy(pristine + TO, TO_CODE, sizeof TO_CODE);
+    memcpy(pristine + TP, TP_CODE, sizeof TP_CODE);
     test_jmp_site();
     test_relocated_site();
     test_adjacent_sites();
@@ -882,6 +1275,14 @@ int main(int argc, char **argv) {
     test_fp_knob_off_is_byte_identical();
     test_fp_changed_bytes_refused();
     test_fp_mxcsr_sensitivity();
+    test_fp_trap_emulate_direct();
+    test_fp_trap_scalar_via_handler();
+    test_fp_trap_packed_via_handler();
+    test_fp_trap_mxcsr_sensitivity();
+    test_fp_trap_needs_xmm();
+    test_fp_trap_preserves_ymm();
+    test_fp_trap_changed_bytes_refused();
+    test_table_load_trapped_fp();
     puts("isa-stub-test ok");
     return 0;
 }
